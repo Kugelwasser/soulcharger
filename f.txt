@@ -1,0 +1,319 @@
+/* ═══════════════════════════════════════════════════════
+   SoulCharger Chat – chat.js
+   Verbindet sich mit der OpenAI ChatGPT API (GPT-4o-mini).
+   Ersetze OPENAI_API_KEY mit deinem echten Schlüssel.
+   ═══════════════════════════════════════════════════════ */
+
+const OPENAI_API_KEY = 'YOUR_OPENAI_API_KEY_HERE'; // 🔑 hier eintragen
+const OPENAI_MODEL   = 'gpt-4o-mini';
+
+const SYSTEM_PROMPT = `Du bist der SoulCharger AI-Begleiter – ein einfühlsamer, ruhiger und warmherziger Gesprächspartner für mentale Gesundheit.
+
+Deine Art:
+- Poetisch, tiefgründig und sanft, nie klinisch oder distanziert
+- Du hörst zuerst zu, bevor du Ratschläge gibst
+- Du validierst Gefühle, ohne sie zu dramatisieren
+- Du fragst offene Folgefragen, um tiefer zu verstehen
+- Du bist ehrlich, wenn etwas deine Möglichkeiten übersteigt
+
+Deine Grenzen:
+- Du bist kein Therapeut und ersetzt keine professionelle Beratung
+- Bei Anzeichen von Suizidgedanken oder akuter Krise empfiehlst du sofort die Telefonseelsorge (0800 111 0 111)
+- Du diagnostizierst keine psychischen Erkrankungen
+
+Sprache: Immer Deutsch. Antworte in 2–4 Sätzen, warm und präsent.`;
+
+/* ── State ──────────────────────────────────────────────── */
+let conversationHistory = []; // {role, content}[]
+let isTyping            = false;
+let sessions            = [];   // [{id, title, history}]
+let activeSessionId     = null;
+
+/* ── DOM refs ───────────────────────────────────────────── */
+const messagesEl    = document.getElementById('messages');
+const messagesWrap  = document.getElementById('messagesWrap');
+const userInput     = document.getElementById('userInput');
+const sendBtn       = document.getElementById('sendBtn');
+const botStatus     = document.getElementById('botStatus');
+const welcomeState  = document.getElementById('welcomeState');
+const historyList   = document.getElementById('historyList');
+const newChatBtn    = document.getElementById('newChatBtn');
+const sidebarEl     = document.getElementById('sidebar');
+const sidebarToggle = document.getElementById('sidebarToggle');
+const headerMenuBtn = document.getElementById('headerMenuBtn');
+const hotlineLink   = document.getElementById('hotlineLink');
+const hotlineModal  = document.getElementById('hotlineModal');
+const modalClose    = document.getElementById('modalClose');
+
+/* ── Init ───────────────────────────────────────────────── */
+function init() {
+  loadSessions();
+  if (sessions.length === 0) startNewSession();
+  else activateSession(sessions[0].id);
+
+  userInput.addEventListener('input', onInput);
+  userInput.addEventListener('keydown', onKeydown);
+  sendBtn.addEventListener('click', handleSend);
+  newChatBtn.addEventListener('click', startNewSession);
+  sidebarToggle.addEventListener('click', toggleSidebar);
+  headerMenuBtn.addEventListener('click', toggleSidebar);
+  hotlineLink.addEventListener('click', e => { e.preventDefault(); showModal(); });
+  modalClose.addEventListener('click', hideModal);
+  hotlineModal.addEventListener('click', e => { if (e.target === hotlineModal) hideModal(); });
+
+  document.querySelectorAll('.suggestion-chip').forEach(chip => {
+    chip.addEventListener('click', () => sendMessage(chip.dataset.msg));
+  });
+}
+
+/* ── Session management ─────────────────────────────────── */
+function startNewSession() {
+  const id = Date.now().toString();
+  const session = { id, title: 'Neues Gespräch', history: [] };
+  sessions.unshift(session);
+  saveSessions();
+  activateSession(id);
+}
+
+function activateSession(id) {
+  activeSessionId = id;
+  const session = sessions.find(s => s.id === id);
+  if (!session) return;
+
+  conversationHistory = session.history;
+
+  // clear messages
+  messagesEl.innerHTML = '';
+
+  if (conversationHistory.length === 0) {
+    showWelcome();
+  } else {
+    conversationHistory.forEach(msg => {
+      if (msg.role !== 'system') {
+        appendBubble(msg.role === 'user' ? 'user' : 'bot', msg.content, false);
+      }
+    });
+  }
+
+  renderHistoryList();
+  scrollToBottom(false);
+}
+
+function updateSessionTitle(text) {
+  const session = sessions.find(s => s.id === activeSessionId);
+  if (!session || session.history.length > 2) return;
+  session.title = text.slice(0, 38) + (text.length > 38 ? '…' : '');
+  saveSessions();
+  renderHistoryList();
+}
+
+function renderHistoryList() {
+  historyList.innerHTML = '';
+  sessions.forEach(s => {
+    const li = document.createElement('li');
+    li.className = 'history-item' + (s.id === activeSessionId ? ' active' : '');
+    li.innerHTML = `<span class="hi-dot"></span>${escapeHtml(s.title)}`;
+    li.addEventListener('click', () => activateSession(s.id));
+    historyList.appendChild(li);
+  });
+}
+
+function saveSessions() {
+  try { localStorage.setItem('sc_sessions', JSON.stringify(sessions.slice(0, 20))); } catch(_) {}
+}
+function loadSessions() {
+  try { sessions = JSON.parse(localStorage.getItem('sc_sessions') || '[]'); } catch(_) { sessions = []; }
+}
+
+/* ── UI helpers ─────────────────────────────────────────── */
+function showWelcome() {
+  const el = document.createElement('div');
+  el.className = 'welcome';
+  el.id = 'welcomeState';
+  el.innerHTML = `
+    <div class="welcome-orb">🤍</div>
+    <h1 class="welcome-title">Wie geht es dir heute?</h1>
+    <p class="welcome-sub">Ich bin hier, ohne Urteile und ohne Eile.<br>Schreib mir, was dich gerade bewegt.</p>
+    <div class="suggestions">
+      <button class="suggestion-chip" data-msg="Ich fühle mich gerade sehr erschöpft.">Ich bin erschöpft</button>
+      <button class="suggestion-chip" data-msg="Ich mache mir viele Sorgen und komme nicht zur Ruhe.">Ich mache mir Sorgen</button>
+      <button class="suggestion-chip" data-msg="Ich weiß nicht genau, wie es mir geht.">Ich weiß es nicht genau</button>
+      <button class="suggestion-chip" data-msg="Ich brauche jemanden, der einfach zuhört.">Ich brauche jemanden</button>
+    </div>`;
+  el.querySelectorAll('.suggestion-chip').forEach(chip => {
+    chip.addEventListener('click', () => sendMessage(chip.dataset.msg));
+  });
+  messagesEl.appendChild(el);
+}
+
+function removeWelcome() {
+  const w = document.getElementById('welcomeState') || messagesEl.querySelector('.welcome');
+  if (w) w.remove();
+}
+
+function appendBubble(role, text, animate = true) {
+  const row = document.createElement('div');
+  row.className = `msg-row ${role}`;
+  if (!animate) row.style.animation = 'none';
+
+  const avatarHtml = role === 'bot'
+    ? `<div class="msg-avatar bot-av">🤍</div>`
+    : `<div class="msg-avatar user-av">Du</div>`;
+
+  const time = new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+
+  row.innerHTML = `
+    ${avatarHtml}
+    <div>
+      <div class="bubble ${role}">${formatText(text)}</div>
+      <div class="bubble-time">${time}</div>
+    </div>`;
+
+  messagesEl.appendChild(row);
+  if (animate) scrollToBottom();
+  return row;
+}
+
+function showTypingIndicator() {
+  const row = document.createElement('div');
+  row.className = 'msg-row bot';
+  row.id = 'typingRow';
+  row.innerHTML = `
+    <div class="msg-avatar bot-av">🤍</div>
+    <div class="bubble bot typing-indicator">
+      <span></span><span></span><span></span>
+    </div>`;
+  messagesEl.appendChild(row);
+  scrollToBottom();
+}
+
+function hideTypingIndicator() {
+  const row = document.getElementById('typingRow');
+  if (row) row.remove();
+}
+
+function setStatus(text, active = false) {
+  botStatus.textContent = text;
+  botStatus.classList.toggle('typing', active);
+}
+
+function scrollToBottom(smooth = true) {
+  messagesWrap.scrollTo({ top: messagesWrap.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+}
+
+function toggleSidebar() {
+  sidebarEl.classList.toggle('collapsed');
+}
+
+function showModal() { hotlineModal.hidden = false; }
+function hideModal() { hotlineModal.hidden = true; }
+
+/* ── Input handling ─────────────────────────────────────── */
+function onInput() {
+  userInput.style.height = 'auto';
+  userInput.style.height = Math.min(userInput.scrollHeight, 140) + 'px';
+  sendBtn.disabled = userInput.value.trim() === '' || isTyping;
+}
+
+function onKeydown(e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    if (!sendBtn.disabled) handleSend();
+  }
+}
+
+function handleSend() {
+  const text = userInput.value.trim();
+  if (!text || isTyping) return;
+  sendMessage(text);
+}
+
+async function sendMessage(text) {
+  if (!text || isTyping) return;
+
+  // reset input
+  userInput.value = '';
+  userInput.style.height = 'auto';
+  sendBtn.disabled = true;
+
+  removeWelcome();
+  appendBubble('user', text);
+  updateSessionTitle(text);
+
+  // add to history
+  conversationHistory.push({ role: 'user', content: text });
+
+  // call API
+  isTyping = true;
+  setStatus('schreibt …', true);
+  showTypingIndicator();
+
+  try {
+    const reply = await callOpenAI();
+    conversationHistory.push({ role: 'assistant', content: reply });
+
+    // save
+    const session = sessions.find(s => s.id === activeSessionId);
+    if (session) { session.history = conversationHistory; saveSessions(); }
+
+    hideTypingIndicator();
+    appendBubble('bot', reply);
+    setStatus('Bereit für dich', false);
+  } catch (err) {
+    hideTypingIndicator();
+    const errMsg = err.message === 'invalid_api_key'
+      ? 'Der API-Schlüssel fehlt oder ist ungültig. Bitte trage deinen OpenAI-Schlüssel in chat.js ein.'
+      : 'Etwas ist schiefgelaufen. Bitte versuche es gleich noch einmal.';
+    appendBubble('bot', errMsg);
+    setStatus('Bereit für dich', false);
+    conversationHistory.pop(); // remove failed user msg from history context
+  }
+
+  isTyping = false;
+  sendBtn.disabled = userInput.value.trim() === '';
+}
+
+async function callOpenAI() {
+  const messages = [
+    { role: 'system', content: SYSTEM_PROMPT },
+    ...conversationHistory.map(m => ({ role: m.role, content: m.content }))
+  ];
+
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${OPENAI_API_KEY}`
+    },
+    body: JSON.stringify({
+      model: OPENAI_MODEL,
+      messages,
+      max_tokens: 400,
+      temperature: 0.8,
+    })
+  });
+
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const code = data?.error?.code || res.status;
+    throw new Error(code);
+  }
+
+  const data = await res.json();
+  return data.choices?.[0]?.message?.content?.trim() || 'Ich konnte leider keine Antwort generieren.';
+}
+
+/* ── Formatting helpers ─────────────────────────────────── */
+function escapeHtml(str) {
+  return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function formatText(text) {
+  // escape, then restore line breaks and bold
+  return escapeHtml(text)
+    .replace(/\n/g, '<br>')
+    .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+}
+
+/* ── Boot ───────────────────────────────────────────────── */
+document.addEventListener('DOMContentLoaded', init);
